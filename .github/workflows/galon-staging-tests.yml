@@ -1,0 +1,58 @@
+name: Secure Point staging tests
+
+on:
+  push:
+    branches: [galon-staging]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: secure-point-staging-tests
+  cancel-in-progress: true
+
+jobs:
+  django-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: securepoint_ci
+          POSTGRES_USER: securepoint_ci
+          POSTGRES_PASSWORD: ci-only-not-a-secret
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U securepoint_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql://securepoint_ci:ci-only-not-a-secret@127.0.0.1:5432/securepoint_ci
+      DJANGO_DEBUG: "1"
+      ALLOWED_HOSTS: localhost,127.0.0.1,testserver
+      SECURE_SSL_REDIRECT: "0"
+      EMAIL_BACKEND: django.core.mail.backends.locmem.EmailBackend
+      HIK_GATEWAY_WEBHOOK_TOKEN: ""
+      HIK_GATEWAY_ALLOWED_IPS: ""
+      BETA_MODE: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install backend dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Migrate empty PostgreSQL database
+        working-directory: app
+        run: python manage.py migrate --noinput
+      - name: Check Django configuration
+        working-directory: app
+        run: python manage.py check
+      - name: Run full regression suite
+        working-directory: app
+        run: python manage.py test --noinput --verbosity 2

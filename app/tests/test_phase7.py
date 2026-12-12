@@ -111,6 +111,11 @@ class AdminDashboardTests(APITestCase):
         # Should either return 200 or redirect (due to staff_member_required)
         self.assertIn(response.status_code, [200, 302])
 
+    def test_dashboard_denies_authenticated_non_staff(self):
+        self.client.force_login(self.regular, backend='django.contrib.auth.backends.ModelBackend')
+        response = self.client.get("/admin/dashboard/metrics/")
+        self.assertIn(response.status_code, [302, 403])
+
     def test_dashboard_returns_json_structure(self):
         """Test dashboard endpoint exists and can be accessed."""
         # Test that the view can at least be imported and configured

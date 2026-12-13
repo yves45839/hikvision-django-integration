@@ -558,4 +558,4 @@ def ingest_acs_event(device: Device, acs_event: dict) -> tuple[RawEvent | None, 
             "AccessControllerEvent": normalized_acs_event,
         }
     }
-    return ingest_event(wrapped, source=AttendanceLog.SOURCE_CATCHUP)
+    return ingest_event(wrapped, source=AttendanceLog.SOURCE_CATCHUP, tenant=device.tenant)

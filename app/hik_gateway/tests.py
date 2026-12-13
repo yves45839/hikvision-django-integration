@@ -289,6 +289,31 @@ class HikWebhookTenantRoutingTests(APITestCase):
             status="online",
         )
 
+    def test_catchup_preserves_tenant_and_deduplication_with_shared_device_index(self):
+        from hik_gateway.services.webhook_ingest import ingest_acs_event
+
+        payload = {
+            "attendanceStatus": "checkin",
+            "employeeNoString": "E1001",
+            "serialNo": "100",
+            "subEventType": 1,
+            "dateTime": "2026-02-01T08:00:00Z",
+        }
+        raw_a, attendance_a = ingest_acs_event(self.device_a, payload)
+        raw_b, attendance_b = ingest_acs_event(self.device_b, payload)
+        duplicate_b, _ = ingest_acs_event(self.device_b, payload)
+
+        self.assertEqual(raw_a.tenant_id, self.tenant_a.pk)
+        self.assertEqual(raw_a.device_id, self.device_a.pk)
+        self.assertEqual(raw_b.tenant_id, self.tenant_b.pk)
+        self.assertEqual(raw_b.device_id, self.device_b.pk)
+        self.assertEqual(attendance_a.tenant_id, self.tenant_a.pk)
+        self.assertEqual(attendance_b.tenant_id, self.tenant_b.pk)
+        self.assertNotEqual(raw_a.pk, raw_b.pk)
+        self.assertEqual(duplicate_b.pk, raw_b.pk)
+        self.assertEqual(RawEvent.objects.count(), 2)
+        self.assertEqual(AttendanceLog.objects.count(), 2)
+
     def test_webhook_routes_event_to_devices_of_given_tenant(self):
         payload = {
             "EventNotificationAlert": {
@@ -2518,7 +2543,7 @@ class HikCatchupServiceTests(APITestCase):
 
     @patch("hik_gateway.services.catchup.ingest_acs_event")
     @patch("hik_gateway.services.catchup.get_shared_gateway_client")
-    def test_initial_catchup_uses_full_history_window(self, mock_get_client, mock_ingest):
+    def test_initial_catchup_uses_configured_history_window(self, mock_get_client, mock_ingest):
         from hik_gateway.services.catchup import catchup_device
 
         mock_client = mock_get_client.return_value
@@ -2533,11 +2558,52 @@ class HikCatchupServiceTests(APITestCase):
         ]
         mock_ingest.return_value = (None, None)
 
-        processed = catchup_device(self.device, max_results=50)
+        fixed_now = datetime(2026, 4, 1, 12, 0, tzinfo=dt_timezone.utc)
+        with self.settings(HIK_CATCHUP_LOOKBACK_HOURS=48), patch(
+            "hik_gateway.services.catchup.timezone.now", return_value=fixed_now
+        ):
+            processed = catchup_device(self.device, max_results=50)
 
         self.assertEqual(processed, 0)
-        first_call_condition = mock_client.acs_event_search.call_args_list[0].args[1]
-        self.assertEqual(first_call_condition["AcsEventCond"]["startTime"], "1970-01-01T00:00:00+00:00")
+        first_call_condition = mock_client.acs_event_search.call_args_list[0].args[1]["AcsEventCond"]
+        self.assertEqual(first_call_condition["startTime"], "2026-03-30T12:00:00")
+        self.assertEqual(first_call_condition["endTime"], "2026-04-01T12:00:00")
+
+    @patch("hik_gateway.services.catchup.ingest_acs_event")
+    @patch("hik_gateway.services.catchup.get_shared_gateway_client")
+    def test_resume_recovers_events_after_outage_longer_than_initial_window(self, mock_get_client, mock_ingest):
+        from hik_gateway.models import DeviceCursor
+        from hik_gateway.services.catchup import catchup_device
+        from types import SimpleNamespace
+
+        DeviceCursor.objects.create(
+            device=self.device,
+            tenant=self.tenant,
+            last_event_time=datetime(2026, 3, 25, 8, 0, tzinfo=dt_timezone.utc),
+            last_serial_no=10,
+        )
+        recovered_at = datetime(2026, 3, 26, 9, 0, tzinfo=dt_timezone.utc)
+        mock_client = mock_get_client.return_value
+        mock_client.acs_event_search.return_value = {
+            "AcsEvent": {"totalMatches": 1, "InfoList": [
+                {"serialNo": 11, "time": "2026-03-26T09:00:00Z"},
+            ]}
+        }
+        mock_ingest.return_value = (
+            SimpleNamespace(serial_no=11, event_datetime=recovered_at), None
+        )
+        with self.settings(HIK_CATCHUP_LOOKBACK_HOURS=24), patch(
+            "hik_gateway.services.catchup.timezone.now",
+            return_value=datetime(2026, 4, 1, 12, 0, tzinfo=dt_timezone.utc),
+        ):
+            self.assertEqual(catchup_device(self.device), 1)
+
+        condition = mock_client.acs_event_search.call_args.args[1]["AcsEventCond"]
+        self.assertEqual(condition["startTime"], "2026-03-25T07:58:00")
+        self.assertEqual(mock_client.acs_event_search.call_count, 1)
+        cursor = DeviceCursor.objects.get(device=self.device)
+        self.assertEqual(cursor.last_serial_no, 11)
+        self.assertEqual(cursor.last_event_time, recovered_at)
 
     @patch("hik_gateway.services.catchup.ingest_acs_event")
     @patch("hik_gateway.services.catchup.get_shared_gateway_client")
@@ -2659,10 +2725,15 @@ class HikCatchupServiceTests(APITestCase):
             (SimpleNamespace(serial_no=106, event_datetime=datetime(2026, 3, 22, 5, 41, 52, tzinfo=dt_timezone.utc)), None),
         ]
 
-        processed = catchup_device(self.device, max_results=5)
+        with self.settings(HIK_CATCHUP_LOOKBACK_HOURS=24), patch(
+            "hik_gateway.services.catchup.timezone.now",
+            return_value=datetime(2026, 4, 1, 12, 0, tzinfo=dt_timezone.utc),
+        ):
+            processed = catchup_device(self.device, max_results=5)
         cursor = DeviceCursor.objects.get(device=self.device)
 
         self.assertEqual(processed, 2)
+        self.assertEqual(mock_client.acs_event_search.call_count, 3)
         self.assertEqual(cursor.last_serial_no, 106)
         self.assertEqual(cursor.last_event_time, datetime(2026, 3, 22, 5, 41, 52, tzinfo=dt_timezone.utc))
 

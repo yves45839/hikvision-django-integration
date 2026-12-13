@@ -119,10 +119,16 @@ def catchup_device(device: Device, max_results: int = 50) -> int:
 
     now = timezone.now()
     lookback_floor = now - timedelta(hours=_catchup_lookback_hours())
+    # The configurable initial window applies only to newly connected devices.
+    # For an existing cursor, retain the overlap and recover missed events even
+    # after an outage longer than the initial window.
+    stale_cursor = (
+        cursor.last_event_time is not None and cursor.last_event_time < lookback_floor
+    )
     if cursor.last_event_time is None:
         start_time = lookback_floor
     else:
-        start_time = max(cursor.last_event_time - timedelta(minutes=2), lookback_floor)
+        start_time = cursor.last_event_time - timedelta(minutes=2)
     end_time = now
     # Start each catchup window from position 0 to avoid skipping recent events.
     # Reusing a stale search position from a previous window can miss new pointages.
@@ -135,6 +141,8 @@ def catchup_device(device: Device, max_results: int = 50) -> int:
     max_processed_time = cursor.last_event_time
     max_serial_no = cursor.last_serial_no
     window_fallback_used = False
+    saw_records = False
+    window_ignored = False
 
     while True:
         condition_with_window = {
@@ -165,7 +173,11 @@ def catchup_device(device: Device, max_results: int = 50) -> int:
         if not events:
             break
 
+        saw_records = True
         for event in events:
+            event_timestamp = _event_time(str(event.get("dateTime") or event.get("time") or ""))
+            if event_timestamp is not None and not (start_time <= event_timestamp <= end_time):
+                window_ignored = True
             raw_event, _ = ingest_acs_event(device, event)
             if raw_event:
                 if raw_event.serial_no is not None and (max_serial_no is None or raw_event.serial_no > max_serial_no):
@@ -197,7 +209,7 @@ def catchup_device(device: Device, max_results: int = 50) -> int:
         (initial_last_event_time is not None or initial_last_serial_no is not None)
         and not serial_advanced
         and not time_advanced
-        and window_fallback_used
+        and (window_fallback_used or window_ignored or (stale_cursor and saw_records))
     )
 
     if should_tail_resync:

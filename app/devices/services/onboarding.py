@@ -104,7 +104,8 @@ def process_job(*, job_id: int, ehome_key: str) -> DeviceOnboardingJob:
     with transaction.atomic():
         job = (
             DeviceOnboardingJob.objects.select_for_update()
-            .select_related("tenant", "organization", "requested_by")
+            # Lock only the onboarding row: requested_by is nullable and PostgreSQL
+            # rejects FOR UPDATE across the nullable side of an outer join.
             .get(id=job_id)
         )
         if job.status != DeviceOnboardingJob.STATUS_PENDING:

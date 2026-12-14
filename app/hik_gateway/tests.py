@@ -995,6 +995,7 @@ class HikDeviceDispatchTests(APITestCase):
         from devices.models import Device as CoreDevice
         from hik_gateway.services.device_dispatch import dispatch_hik_devices_to_core_devices
 
+        CoreDevice.objects.create(tenant=self.tenant, serial_number="SN-DISPATCH", dev_index="IDX-DISPATCH")
         count = dispatch_hik_devices_to_core_devices()
 
         self.assertEqual(count, 1)
@@ -2842,6 +2843,8 @@ class HikDeviceSyncServiceTests(APITestCase):
         from hik_gateway.services.device_sync import sync_gateway_devices
 
         tenant = Tenant.objects.create(name="Tenant Settings Gateway", code="tenant-settings-gw")
+        from devices.models import Device as CoreDevice
+        CoreDevice.objects.create(tenant=tenant, serial_number="SN-SETTINGS", dev_index="IDX-SETTINGS")
         mock_get_client.return_value.device_list_all.return_value = {
             "SearchResult": {
                 "MatchList": [
@@ -2879,6 +2882,9 @@ class HikDeviceSyncServiceTests(APITestCase):
         Gateway.objects.create(tenant=t1, base_url="https://gw-sync-1.local", username="admin", password="pass")
         Gateway.objects.create(tenant=t2, base_url="https://gw-sync-2.local", username="admin", password="pass")
 
+        from devices.models import Device as CoreDevice
+        CoreDevice.objects.create(tenant=t1, serial_number="SN-SYNC-1", dev_index="IDX-SYNC-1")
+        CoreDevice.objects.create(tenant=t2, serial_number="SN-SYNC-2", dev_index="IDX-SYNC-2")
         mock_sync.side_effect = [2, 3]
 
         total = sync_all_gateways()
@@ -2892,9 +2898,11 @@ class HikDeviceSyncServiceTests(APITestCase):
     def test_sync_all_gateways_falls_back_to_all_tenants_with_settings_gateway(self, mock_sync):
         from hik_gateway.services.device_sync import sync_all_gateways
 
-        Tenant.objects.create(name="Tenant Settings 1", code="tenant-settings-1")
-        Tenant.objects.create(name="Tenant Settings 2", code="tenant-settings-2")
-
+        t1 = Tenant.objects.create(name="Tenant Settings 1", code="tenant-settings-1")
+        t2 = Tenant.objects.create(name="Tenant Settings 2", code="tenant-settings-2")
+        from devices.models import Device as CoreDevice
+        CoreDevice.objects.create(tenant=t1, serial_number="SN-SETTINGS-1", dev_index="IDX-SETTINGS-1")
+        CoreDevice.objects.create(tenant=t2, serial_number="SN-SETTINGS-2", dev_index="IDX-SETTINGS-2")
         mock_sync.side_effect = [1, 4]
 
         total = sync_all_gateways()

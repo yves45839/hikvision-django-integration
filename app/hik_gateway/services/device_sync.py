@@ -12,6 +12,8 @@ from django.utils.dateparse import parse_datetime
 from hik_gateway.models import Device, Gateway
 from hik_gateway.services.device_payload import extract_devices, normalize_device
 from hik_gateway.services.gateway_connection import get_shared_gateway_client
+from hik_gateway.services.device_registry import identity, registered_pairs, reported_status, claim_conflicts
+from devices.models import Device as CoreDevice
 from tenants.models import Tenant
 
 logger = logging.getLogger(__name__)
@@ -153,6 +155,9 @@ def _sync_one_device(*, tenant, gateway, item: dict, normalized: dict, last_seen
 def sync_gateway_devices(tenant=None) -> int:
     if tenant is None:
         return 0
+    approved = registered_pairs(tenant)
+    if not approved:
+        return 0
 
     client = get_shared_gateway_client(tenant_code=tenant.code)
     response = client.device_list_all()
@@ -167,19 +172,22 @@ def sync_gateway_devices(tenant=None) -> int:
             gateway = Gateway.objects.create(
                 tenant=tenant,
                 base_url=base_url,
-                username=username,
-                password=password,
+                # Shared credentials remain in the server environment.
+                username="",
+                password="",
             )
 
     synced = 0
     for item in items:
         normalized = normalize_device(item)
-        dev_index = normalized["dev_index"]
-        serial_number = normalized["serial_number"]
-        if not dev_index or not serial_number:
+        dev_index, serial_number = identity(item)
+        if (dev_index, serial_number) not in approved or claim_conflicts(tenant, dev_index, serial_number):
             continue
+        normalized["dev_index"] = dev_index
+        normalized["serial_number"] = serial_number
+        normalized["status"] = reported_status(item)
 
-        last_seen = _as_aware(parse_datetime(item.get("lastOnlineTime", "")))
+        last_seen = _as_aware(parse_datetime(item.get("lastOnlineTime") or ""))
         synced += int(
             _sync_one_device(
                 tenant=tenant,
@@ -194,17 +202,6 @@ def sync_gateway_devices(tenant=None) -> int:
 
 
 def sync_all_gateways() -> int:
-    # Initial sync must not depend on existing devices.
-    #
-    # When DB gateways exist, sync only tenants that have at least one gateway row.
-    # When using settings-based singleton credentials (no Gateway row), sync every
-    # tenant because each tenant still needs local Device mapping.
-    total = 0
-    if Tenant.objects.filter(hik_gateways__isnull=False).exists():
-        tenants = Tenant.objects.filter(hik_gateways__isnull=False).distinct()
-    else:
-        tenants = Tenant.objects.all()
-
-    for tenant in tenants.iterator():
-        total += sync_gateway_devices(tenant)
-    return total
+    tenant_ids = CoreDevice.objects.exclude(tenant=None).values("tenant_id")
+    tenants = Tenant.objects.filter(pk__in=tenant_ids, is_active=True)
+    return sum(sync_gateway_devices(tenant) for tenant in tenants.iterator())

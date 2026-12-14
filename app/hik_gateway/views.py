@@ -32,7 +32,7 @@ from hik_gateway.client import HikGatewayClient  # backward-compatible import fo
 from hik_gateway.models import AttendanceCorrection, AttendanceCorrectionLog, AttendanceLog, Device
 from hik_gateway.services.device_payload import extract_devices, normalize_device
 from hik_gateway.services.device_dispatch import dispatch_hik_devices_to_core_devices
-from hik_gateway.services.device_sync import sync_all_gateways
+from hik_gateway.services.device_sync import sync_all_gateways, sync_gateway_devices
 from hik_gateway.services.device_registry import identity, reported_status, claim_conflicts
 from devices.models import Device as CoreDevice
 from tenants.services import get_user_tenant_ids
@@ -1207,9 +1207,18 @@ def _build_attendance_csv_response(
 @api_view(["POST"])
 @permission_classes([IsAuthenticated])
 def hik_sync_devices_api(request: HttpRequest) -> Response:
-    denied = _require_admin_api(request)
-    if denied is not None:
-        return denied
+    tenant_code = str(request.data.get("tenant_code") or request.data.get("tenant") or "").strip()
+    tenant = None
+    if tenant_code:
+        denied, tenant = _require_tenant_scope_api(request, tenant_code)
+        if denied is not None:
+            return denied
+        if not tenant.is_active or not has_tenant_role(request.user, tenant, TenantRole.OPERATOR):
+            return Response({"detail": "Insufficient role for synchronization."}, status=status.HTTP_403_FORBIDDEN)
+    else:
+        denied = _require_admin_api(request)
+        if denied is not None:
+            return denied
 
     lock_key = "hik_gateway:sync-devices-lock"
     if not cache.add(lock_key, "1", timeout=90):
@@ -1220,8 +1229,12 @@ def hik_sync_devices_api(request: HttpRequest) -> Response:
 
     dispatch_core_devices = _to_bool(request.data.get("dispatch_core_devices", True))
     try:
-        synced = sync_all_gateways()
-        dispatched = dispatch_hik_devices_to_core_devices() if dispatch_core_devices else 0
+        if tenant is not None:
+            synced = sync_gateway_devices(tenant)
+            dispatched = dispatch_hik_devices_to_core_devices(tenant=tenant) if dispatch_core_devices else 0
+        else:
+            synced = sync_all_gateways()
+            dispatched = dispatch_hik_devices_to_core_devices() if dispatch_core_devices else 0
         return Response(
             {
                 "status": "ok",
@@ -1231,6 +1244,9 @@ def hik_sync_devices_api(request: HttpRequest) -> Response:
             },
             status=status.HTTP_200_OK,
         )
+    except Exception:
+        logger.warning("Hik Device Gateway synchronization failed")
+        return Response({"detail": "Hik Device Gateway unavailable or not configured."}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     finally:
         cache.delete(lock_key)
 

@@ -71,3 +71,19 @@ class TPPInventoryApiTests(APITestCase):
         response = self.client.post("/api/hikgateway/acs-events/", {"dev_index":"IDX-A","tenant":"tpp-a"}, format="json")
         self.assertEqual(response.status_code, 200)
         gateway.assert_called_once_with(tenant_code="tpp-a")
+
+    @patch("hik_gateway.views.dispatch_hik_devices_to_core_devices")
+    @patch("hik_gateway.views.sync_gateway_devices")
+    def test_sync_is_scoped_to_active_tenant(self, sync, dispatch):
+        sync.return_value = 1
+        dispatch.return_value = 1
+        result = self.client.post("/api/hikgateway/sync-devices/", {"tenant_code": "tpp-a"}, format="json")
+        self.assertEqual(result.status_code, 200)
+        sync.assert_called_once_with(self.a)
+        dispatch.assert_called_once_with(tenant=self.a)
+
+    @patch("hik_gateway.views.sync_gateway_devices")
+    def test_sync_cannot_target_foreign_tenant(self, sync):
+        result = self.client.post("/api/hikgateway/sync-devices/", {"tenant_code": "tpp-b"}, format="json")
+        self.assertEqual(result.status_code, 403)
+        sync.assert_not_called()

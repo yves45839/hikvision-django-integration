@@ -26,8 +26,8 @@ def _dispatch_one(hik_device: GatewayDevice) -> bool:
     return True
 
 
-def dispatch_hik_devices_to_core_devices() -> int:
-    return sum(
-        int(_dispatch_one(device))
-        for device in GatewayDevice.objects.select_related("tenant").all().iterator()
-    )
+def dispatch_hik_devices_to_core_devices(*, tenant=None) -> int:
+    devices = GatewayDevice.objects.select_related("tenant").all()
+    if tenant is not None:
+        devices = devices.filter(tenant=tenant)
+    return sum(int(_dispatch_one(device)) for device in devices.iterator())

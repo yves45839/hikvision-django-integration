@@ -140,13 +140,15 @@ def _resolve_from_email() -> str:
 
 
 def _send_auth_email(*, to_email: str, subject: str, body: str) -> None:
-    send_mail(
+    sent_count = send_mail(
         subject=subject,
         message=body,
         from_email=_resolve_from_email(),
         recipient_list=[to_email],
         fail_silently=False,
     )
+    if sent_count != 1:
+        raise RuntimeError("Email provider did not accept the message.")
 
 
 def _build_verification_body(*, tenant_name: str, token: uuid.UUID, otp_code: str, expires_at) -> str:
@@ -439,7 +441,7 @@ def resend_email_verification_api(request):
     except Exception as exc:
         logger.exception("Failed to resend verification email email=%s", email)
         return Response(
-            {"detail": f"Unable to send verification email: {exc}"},
+            {"detail": "Unable to send verification email. Please retry later."},
             status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )
 

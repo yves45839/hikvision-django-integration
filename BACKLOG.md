@@ -30,6 +30,7 @@
 - [x] **2.4 — Onboarding async** · Remplacer `threading.Thread` (`app/devices/services/onboarding.py:233`) par Celery.
 - [x] **2.5 — Catchup ACS planifié** · `hik_catchup_acs_events` → Celery Beat (toutes les 30 s par tenant actif).
 - [x] **2.6 — Provider email pro** · `django-anymail` + Postmark/SES + templates HTML branded i18n FR/EN.
+- [~] **2.6a — Relais temporaire Galon Mail** · Adaptateur API transactionnelle; expéditeur ProAlarme autorisé, clé `mail:send` distincte via coffre, tests d'erreurs et validation effective de réception encore requise.
 
 ## Phase 3 — Stripe (cœur commercial)
 

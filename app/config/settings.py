@@ -333,6 +333,9 @@ EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = _env_bool("EMAIL_USE_TLS", False)
 EMAIL_USE_SSL = _env_bool("EMAIL_USE_SSL", True)
 EMAIL_TIMEOUT = int(os.getenv("EMAIL_TIMEOUT", "30"))
+# Dedicated mail-only credential for the temporarily authorized ProAlarme sender.
+GALON_MAIL_API_KEY = os.getenv("PROALARME_MAIL_API_KEY", "")
+GALON_MAIL_SENDER_DOMAIN = os.getenv("GALON_MAIL_SENDER_DOMAIN", "")
 FRONTEND_AUTH_BASE_URL = os.getenv("FRONTEND_AUTH_BASE_URL", "http://localhost:3000")
 
 # 1.4: Logging configuration

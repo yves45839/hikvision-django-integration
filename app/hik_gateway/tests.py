@@ -612,6 +612,9 @@ class HikDevicesPageTests(APITestCase):
             password="pass",
         )
 
+    def login_staff(self):
+        self.client.force_login(get_user_model().objects.create_user(username="diagnostic-staff", password="test", is_staff=True))
+
     @patch("hik_gateway.services.gateway_connection.HikGatewayClient.device_list")
     def test_page_displays_devices_from_search_result_payload(self, mock_device_list):
         mock_device_list.return_value = {
@@ -631,6 +634,7 @@ class HikDevicesPageTests(APITestCase):
             }
         }
 
+        self.login_staff()
         response = self.client.get("/api/hik/devices?tenant=tenant-ui")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -663,6 +667,7 @@ class HikDevicesPageTests(APITestCase):
             }
         }
 
+        self.login_staff()
         response = self.client.get("/api/hik/devices?tenant=tenant-ui&format=json")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -741,6 +746,7 @@ class HikDevicesPageTests(APITestCase):
             }
         }
 
+        self.login_staff()
         response = self.client.get("/api/hik/devices?tenant=TENANT-UI")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -748,7 +754,7 @@ class HikDevicesPageTests(APITestCase):
         self.assertContains(response, "FN2090414")
 
     @patch("hik_gateway.services.gateway_connection.HikGatewayClient.device_list")
-    def test_page_allows_unassigned_only_for_authenticated_non_admin(self, mock_device_list):
+    def test_page_denies_unassigned_to_non_admin(self, mock_device_list):
         mock_device_list.return_value = {
             "SearchResult": {
                 "MatchList": [
@@ -770,11 +776,8 @@ class HikDevicesPageTests(APITestCase):
 
         response = self.client.get("/api/hik/devices?unassigned_only=1&format=json")
 
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        payload = response.json()
-        self.assertEqual(payload["count"], 1)
-        self.assertEqual(payload["results"][0]["dev_index"], "IDX-UNASSIGNED")
-        self.assertEqual(payload["results"][0]["tenant_code"], "")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        mock_device_list.assert_not_called()
 
 
 class HikDevicesApiTests(APITestCase):
@@ -850,7 +853,7 @@ class HikDevicesApiTests(APITestCase):
         self.assertEqual(payload["results"][0]["tenant_code"], "tenant-api")
 
     @patch("hik_gateway.services.gateway_connection.HikGatewayClient.device_list_all")
-    def test_devices_api_allows_unassigned_only_for_authenticated_non_admin(self, mock_device_list_all):
+    def test_devices_api_denies_unassigned_to_non_admin(self, mock_device_list_all):
         mock_device_list_all.return_value = {
             "SearchResult": {
                 "numOfMatches": 1,
@@ -873,11 +876,8 @@ class HikDevicesApiTests(APITestCase):
 
         response = self.client.get("/api/hikgateway/devices/?unassigned_only=1")
 
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        payload = response.json()
-        self.assertEqual(payload["count"], 1)
-        self.assertEqual(payload["results"][0]["devIndex"], "IDX-UNASSIGNED")
-        self.assertEqual(payload["results"][0]["tenant_code"], "")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        mock_device_list_all.assert_not_called()
 
 
 class _DummyResponse:
@@ -1100,6 +1100,7 @@ class HikDeviceDevicesSpaceTests(APITestCase):
             }
         }
 
+        self.client.force_login(get_user_model().objects.create_user(username="space-staff", password="test", is_staff=True))
         response = self.client.get("/api/hikdevice/devices?tenant=tenant-space")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -1114,7 +1115,7 @@ class HikDeviceDevicesSpaceTests(APITestCase):
         self.assertContains(response, "Ajoute ?tenant=&lt;code_tenant&gt;", status_code=status.HTTP_403_FORBIDDEN)
 
     @patch("hik_gateway.services.gateway_connection.HikGatewayClient.device_list_all")
-    def test_space_allows_unassigned_only_for_authenticated_non_admin(self, mock_device_list_all):
+    def test_space_denies_unassigned_to_non_admin(self, mock_device_list_all):
         mock_device_list_all.return_value = {
             "SearchResult": {
                 "MatchList": [
@@ -1135,8 +1136,8 @@ class HikDeviceDevicesSpaceTests(APITestCase):
 
         response = self.client.get("/api/hikdevice/devices?unassigned_only=1")
 
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertContains(response, "Reader Unassigned")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        mock_device_list_all.assert_not_called()
 
 
 class HikGatewayAdminApiTests(APITestCase):
@@ -2215,7 +2216,7 @@ class HikGatewayAdminApiTests(APITestCase):
 class HikAcsEventsApiTests(APITestCase):
     def setUp(self):
         user_model = get_user_model()
-        self.user = user_model.objects.create_user(username="acs-user", password="pass")
+        self.user = user_model.objects.create_user(username="acs-user", password="pass", is_staff=True)
         self.client.force_authenticate(user=self.user)
 
     @patch("hik_gateway.views.get_shared_gateway_client")
@@ -2369,7 +2370,7 @@ class HikAcsEventsApiTests(APITestCase):
 class HikReadCardApiTests(APITestCase):
     def setUp(self):
         user_model = get_user_model()
-        self.user = user_model.objects.create_user(username="read-card-user", password="pass")
+        self.user = user_model.objects.create_user(username="read-card-user", password="pass", is_staff=True)
         self.client.force_authenticate(user=self.user)
 
     @patch("hik_gateway.views.pytime.sleep")

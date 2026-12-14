@@ -33,6 +33,9 @@ from hik_gateway.models import AttendanceCorrection, AttendanceCorrectionLog, At
 from hik_gateway.services.device_payload import extract_devices, normalize_device
 from hik_gateway.services.device_dispatch import dispatch_hik_devices_to_core_devices
 from hik_gateway.services.device_sync import sync_all_gateways
+from hik_gateway.services.device_registry import identity, reported_status, claim_conflicts
+from devices.models import Device as CoreDevice
+from tenants.services import get_user_tenant_ids
 from hik_gateway.services.gateway_connection import get_shared_gateway_client
 from hik_gateway.services.catchup import (
     catchup_all_devices,
@@ -1241,6 +1244,16 @@ def hik_acs_events_api(request: HttpRequest) -> Response:
     if not dev_index:
         return Response({"detail": "dev_index is required"}, status=status.HTTP_400_BAD_REQUEST)
 
+    tenant_code = str(payload_source.get("tenant") or payload_source.get("tenant_code") or "").strip()
+    if not _is_admin_request(request):
+        registered = CoreDevice.objects.filter(dev_index=dev_index, tenant_id__in=get_user_tenant_ids(request.user), tenant__is_active=True).select_related("tenant")
+        if tenant_code:
+            registered = registered.filter(tenant__code__iexact=tenant_code)
+        device = registered.first()
+        if device is None or claim_conflicts(device.tenant, device.dev_index, device.serial_number):
+            return Response({"detail": "Device not registered for this tenant."}, status=status.HTTP_404_NOT_FOUND)
+        tenant_code = device.tenant.code
+
     payload = payload_source.get("payload")
     if payload is None:
         payload = payload_source
@@ -1266,7 +1279,7 @@ def hik_acs_events_api(request: HttpRequest) -> Response:
     )
 
     try:
-        client = get_shared_gateway_client()
+        client = get_shared_gateway_client(tenant_code=tenant_code) if tenant_code else get_shared_gateway_client()
         gateway_response = client.acs_event_search(dev_index, request_payload)
     except Exception as exc:  # noqa: BLE001
         if fallback_payload is None or not _is_bad_json_error_message(exc):
@@ -1334,7 +1347,15 @@ def hik_read_card_api(request: HttpRequest) -> Response:
         return Response({"detail": "dev_index is required"}, status=status.HTTP_400_BAD_REQUEST)
 
     tenant_code = str(request.data.get("tenant") or request.data.get("tenant_code") or "").strip()
-    if tenant_code:
+    if not _is_admin_request(request):
+        registered = CoreDevice.objects.filter(dev_index=dev_index, tenant_id__in=get_user_tenant_ids(request.user), tenant__is_active=True).select_related("tenant")
+        if tenant_code:
+            registered = registered.filter(tenant__code__iexact=tenant_code)
+        device = registered.first()
+        if device is None or not has_tenant_role(request.user, device.tenant, TenantRole.OPERATOR) or claim_conflicts(device.tenant, device.dev_index, device.serial_number):
+            return Response({"detail": "Reader not available to this user."}, status=status.HTTP_404_NOT_FOUND)
+        tenant_code = device.tenant.code
+    elif tenant_code:
         denied, _ = _require_tenant_scope_api(request, tenant_code)
         if denied is not None:
             return denied
@@ -1358,10 +1379,13 @@ def hik_read_card_api(request: HttpRequest) -> Response:
     poll_interval_ms = min(poll_interval_ms, 5000)
 
     if tenant_code:
-        device_exists = Device.objects.filter(
+        device_exists = CoreDevice.objects.filter(
             tenant__code__iexact=tenant_code,
             dev_index=dev_index,
-        ).exists()
+        ).exists() or (_is_admin_request(request) and Device.objects.filter(
+            tenant__code__iexact=tenant_code,
+            dev_index=dev_index,
+        ).exists())
         if not device_exists:
             return Response(
                 {"detail": "Aucun lecteur correspondant a ce tenant."},
@@ -2796,24 +2820,75 @@ def hik_devices_api(request: HttpRequest) -> Response:
     protocol_types = _parse_csv_query_list(protocol_query)
     statuses = _parse_csv_query_list(status_query)
 
-    if not tenant_code and not _is_admin_request(request):
-        if unassigned_only and _is_authenticated_request(request):
-            pass
-        else:
-            return Response(
-                {"detail": "Ajoute ?tenant=<code_tenant> (ou connecte-toi en administrateur pour voir tous les appareils)."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+    is_admin = _is_admin_request(request)
+    if not is_admin and (not tenant_code or unassigned_only or not normalized):
+        return Response(
+            {"detail": "Tenant-scoped normalized inventory is required; raw or unassigned inventory is administrator-only."},
+            status=status.HTTP_403_FORBIDDEN,
+        )
 
     if tenant_code and unassigned_only:
         return Response(
             {"detail": "Utilise soit ?tenant=<code_tenant>, soit ?unassigned_only=1, mais pas les deux."},
             status=status.HTTP_400_BAD_REQUEST,
         )
+    tenant = None
     if tenant_code:
-        denied, _ = _require_tenant_scope_api(request, tenant_code)
+        denied, tenant = _require_tenant_scope_api(request, tenant_code)
         if denied is not None:
             return denied
+
+    if not is_admin:
+        core_rows = list(CoreDevice.objects.filter(tenant=tenant).order_by("id"))
+        if not core_rows:
+            return Response({"count": 0, "results": [], "errors": [], "gateway_state": "not_checked"})
+        by_identity = {}
+        errors = []
+        try:
+            client = get_shared_gateway_client(tenant_code=tenant.code)
+            payload = client.device_list_all(
+                max_result=max_result,
+                protocol_types=protocol_types or None,
+                statuses=statuses or None,
+                dev_type=dev_type,
+                key=key,
+            )
+            by_identity = {identity(item): item for item in extract_devices(payload)}
+            gateway_state = "reachable"
+        except Exception:
+            gateway_state = "unavailable"
+            errors.append("Hik Device Gateway unavailable or not configured.")
+        results = []
+        for core in core_rows:
+            pair = (core.dev_index, core.serial_number)
+            item = by_identity.get(pair)
+            if claim_conflicts(tenant, *pair):
+                item = None
+            state = reported_status(item) if item else ("pending" if core.status == "pending" else "unknown")
+            if key and key.casefold() not in f"{core.serial_number} {core.name} {core.dev_index}".casefold():
+                continue
+            if statuses and state not in statuses:
+                continue
+            if protocol_types and core.protocol not in protocol_types:
+                continue
+            if dev_type and (not item or dev_type != (item.get("devType") or item.get("deviceType"))):
+                continue
+            results.append({
+                "id": core.id,
+                "dev_index": core.dev_index,
+                "devIndex": core.dev_index,
+                "serial_number": core.serial_number,
+                "sn": core.serial_number,
+                "name": core.name or (item or {}).get("devName") or core.serial_number,
+                "status": state,
+                "protocol_type": core.protocol,
+                "model": (item or {}).get("devType") or core.model,
+                "version": (item or {}).get("devVersion") or "",
+                "tenant_code": tenant.code,
+                "connection_verified": item is not None and state in {"online", "offline"},
+                "gateway_state": gateway_state,
+            })
+        return Response({"count": len(results), "results": results, "errors": errors, "gateway_state": gateway_state})
 
     devices = []
     errors = []
@@ -2908,13 +2983,12 @@ def hik_devices_page(request: HttpRequest):
         "gateway_url": "",
     }
 
-    if not tenant_code and not is_admin:
-        if not (unassigned_only and _is_authenticated_request(request)):
-            error_message = "Ajoute ?tenant=<code_tenant> (ou connecte-toi en administrateur pour voir tous les appareils)."
-            if wants_json:
-                return JsonResponse({"detail": error_message}, status=403)
-            context["error"] = error_message
-            return render(request, "hik_gateway/device_list.html", context, status=403)
+    if not is_admin:
+        error_message = "Ajoute ?tenant=<code_tenant> après connexion en administrateur. Utilise LR Time pour les appareils de ton entreprise."
+        if wants_json:
+            return JsonResponse({"detail": error_message}, status=403)
+        context["error"] = error_message
+        return render(request, "hik_gateway/device_list.html", context, status=403)
 
     if tenant_code and unassigned_only:
         error_message = "Utilise soit ?tenant=<code_tenant>, soit ?unassigned_only=1, mais pas les deux."
@@ -3029,10 +3103,9 @@ def hikdevice_devices_space(request: HttpRequest):
         "is_admin": is_admin,
     }
 
-    if not tenant_code and not is_admin:
-        if not (unassigned_only and _is_authenticated_request(request)):
-            context["error"] = "Ajoute ?tenant=<code_tenant> (ou connecte-toi en administrateur pour voir tous les appareils)."
-            return render(request, "hik_gateway/hikdevice_devices_space.html", context, status=403)
+    if not is_admin:
+        context["error"] = "Ajoute ?tenant=<code_tenant> après connexion en administrateur. Utilise LR Time pour les appareils de ton entreprise."
+        return render(request, "hik_gateway/hikdevice_devices_space.html", context, status=403)
 
     if tenant_code and unassigned_only:
         context["error"] = "Utilise soit ?tenant=<code_tenant>, soit ?unassigned_only=1, mais pas les deux."

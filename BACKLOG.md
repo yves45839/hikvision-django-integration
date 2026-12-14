@@ -98,6 +98,7 @@
 ## Phase 9 — Onboarding & growth
 
 - [ ] **9.1 — Wizard premier device** · Test connexion gateway live + diagnostic.
+- [~] **9.1a — Registre ISUP/TPP sécurisé** · Synchronisation des appareils explicitement enregistrés, prévention de réattribution, statut pending avant observation, vérification sur matériel encore requise.
 - [ ] **9.2 — Sample data** · Tenant fraîchement créé ⇒ données démo désactivables.
 - [ ] **9.3 — SSO Google/Microsoft** · `django-allauth`.
 

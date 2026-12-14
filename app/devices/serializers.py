@@ -32,7 +32,15 @@ class DeviceSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         validated_data["protocol"] = "ISUP"
+        validated_data["status"] = "pending"
         return super().create(validated_data)
+
+    def validate(self, attrs):
+        if self.instance:
+            for field in ("tenant", "serial_number", "dev_index"):
+                if field in attrs and attrs[field] != getattr(self.instance, field):
+                    raise serializers.ValidationError({field: "Device identity is immutable; administrator reconciliation is required."})
+        return attrs
 
 
 class DeviceOnboardSerializer(serializers.Serializer):

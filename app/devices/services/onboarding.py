@@ -9,6 +9,7 @@ from django.utils import timezone
 from devices.models import Device, DeviceOnboardingJob, DeviceOrganizationBinding
 from employees.models import Organization
 from hik_gateway.services.device_payload import extract_devices
+from hik_gateway.services.device_registry import claim_conflicts, reported_status
 from hik_gateway.services.gateway_connection import get_shared_gateway_client
 from tenants.services import has_organization_role
 
@@ -162,15 +163,23 @@ def process_job(*, job_id: int, ehome_key: str) -> DeviceOnboardingJob:
 
         add_status = str(out_device.get("status", "")).lower()
         sub_status_code = out_device.get("subStatusCode", "")
-        if add_status not in {"", "ok", "success"} and sub_status_code != "deviceExist":
+        if sub_status_code == "deviceExist":
+            job.status = DeviceOnboardingJob.STATUS_FAILED
+            job.error_message = "Device already exists on the shared gateway; administrator reconciliation required."
+            job.completed_at = timezone.now()
+            job.save(update_fields=["status", "error_message", "completed_at", "updated_at"])
+            return job
+
+        if add_status not in {"", "ok", "success"}:
             job.status = DeviceOnboardingJob.STATUS_FAILED
             job.error_message = "Gateway rejected device onboarding."
-            job.gateway_status = out_device
+            job.gateway_status = {"status": "rejected"}
             job.completed_at = timezone.now()
             job.save(update_fields=["status", "error_message", "gateway_status", "completed_at", "updated_at"])
             return job
 
-        dev_index = out_device.get("devIndex") or ""
+        dev_index = str(out_device.get("devIndex") or "").strip()
+        connection_status = "pending"
         if not dev_index:
             search_payload = gateway_client.device_list_all(
                 max_result=100,
@@ -183,6 +192,8 @@ def process_job(*, job_id: int, ehome_key: str) -> DeviceOnboardingJob:
                 if str(ehome.get("EhomeID") or "").strip() == job.sn:
                     dev_index = str(item.get("devIndex") or "").strip()
                     if dev_index:
+                        state = reported_status(item)
+                        connection_status = state if state != "unknown" else "pending"
                         break
 
         if not dev_index:
@@ -192,16 +203,14 @@ def process_job(*, job_id: int, ehome_key: str) -> DeviceOnboardingJob:
             job.save(update_fields=["status", "error_message", "completed_at", "updated_at"])
             return job
 
-        webhook_payload = build_http_host_payload()
-        if webhook_payload:
-            try:
-                gateway_client.set_http_host(dev_index=dev_index, payload=webhook_payload)
-            except Exception as exc:  # noqa: BLE001
-                job.gateway_status = {
-                    "warning": f"webhook registration failed: {exc}",
-                    "devIndex": dev_index,
-                }
+        if claim_conflicts(tenant, dev_index, job.sn):
+            job.status = DeviceOnboardingJob.STATUS_FAILED
+            job.error_message = "Device identity conflict; administrator reconciliation required."
+            job.completed_at = timezone.now()
+            job.save(update_fields=["status", "error_message", "completed_at", "updated_at"])
+            return job
 
+        # Callback configuration is a separate administrator-operated step.
         with transaction.atomic():
             device = Device.objects.create(
                 owner=job.requested_by,
@@ -210,7 +219,7 @@ def process_job(*, job_id: int, ehome_key: str) -> DeviceOnboardingJob:
                 dev_index=dev_index,
                 name=job.dev_name,
                 protocol="ehomeV5",
-                status="online",
+                status=connection_status,
                 device_username=job.device_username,
                 device_password=job.device_password,
             )
@@ -218,7 +227,7 @@ def process_job(*, job_id: int, ehome_key: str) -> DeviceOnboardingJob:
 
             job.device = device
             job.status = DeviceOnboardingJob.STATUS_COMPLETED
-            job.gateway_status = out_device
+            job.gateway_status = {"status": "registered", "devIndex": dev_index, "connection_status": connection_status}
             job.completed_at = timezone.now()
             job.save(update_fields=["device", "status", "gateway_status", "completed_at", "updated_at"])
         return job

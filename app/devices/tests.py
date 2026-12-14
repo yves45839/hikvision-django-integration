@@ -17,9 +17,9 @@ class DeviceOwnershipTests(APITestCase):
     def setUp(self):
         self.user1 = User.objects.create_user(username='alice', password='pwd12345')
         self.user2 = User.objects.create_user(username='bob', password='pwd12345')
-        self.tenant_a = Tenant.objects.create(name='Tenant A', code='TENANT-A')
+        self.tenant_a = Tenant.objects.create(name='Tenant A', code='TENANT-A', is_domain_verified=True)
         self.tenant_b = Tenant.objects.create(name='Tenant B', code='TENANT-B')
-        TenantMembership.objects.create(user=self.user1, tenant=self.tenant_a, role=TenantRole.VIEWER)
+        TenantMembership.objects.create(user=self.user1, tenant=self.tenant_a, role=TenantRole.OPERATOR)
         TenantMembership.objects.create(user=self.user2, tenant=self.tenant_b, role=TenantRole.VIEWER)
         TenantMembership.objects.create(user=self.user2, tenant=self.tenant_a, role=TenantRole.VIEWER)
 
@@ -46,6 +46,8 @@ class DeviceOwnershipTests(APITestCase):
         self.assertEqual(response.data[0]['serial_number'], 'SN1234567AB')
 
     def test_create_device_with_constraints(self):
+        self.user1.is_staff = True
+        self.user1.save(update_fields=["is_staff"])
         self.client.force_authenticate(self.user1)
         payload = {
             'tenant': self.tenant_a.id,
@@ -164,6 +166,7 @@ class DeviceOwnershipTests(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_201_CREATED)
         self.assertEqual(response.data['dev_index'], 'uuid-001')
+        self.assertEqual(response.data['status'], 'pending')
         device = Device.objects.get(dev_index='uuid-001')
         self.assertEqual(device.tenant, self.tenant_a)
         self.assertEqual(device.device_username, 'operator1')
@@ -171,7 +174,9 @@ class DeviceOwnershipTests(APITestCase):
         self.assertNotIn('device_password', response.data)
 
     @patch('devices.views.get_shared_gateway_client')
-    def test_onboard_device_exist_fallbacks_to_device_list(self, mocked_client):
+    def test_staff_onboard_device_exist_fallbacks_to_device_list(self, mocked_client):
+        self.user1.is_staff = True
+        self.user1.save(update_fields=["is_staff"])
         gateway = Mock()
         gateway.add_device.return_value = {
             'DeviceOutList': {

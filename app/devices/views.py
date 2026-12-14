@@ -15,6 +15,7 @@ from rest_framework.response import Response
 from employees.models import Employee, EmployeeFace, EmployeeFingerprint, Organization
 from employees.services import build_card_info_payloads, build_fingerprint_cfg_payloads, build_user_info_payload
 from hik_gateway.services.device_payload import extract_devices
+from hik_gateway.services.device_registry import claim_conflicts, reported_status
 from hik_gateway.services.gateway_connection import get_shared_gateway_client
 from tenants.models import Tenant, TenantRole
 from tenants.services import has_organization_role, has_tenant_role, scope_queryset_to_user_tenants
@@ -141,6 +142,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
         return queryset
 
     def perform_create(self, serializer):
+        if not (self.request.user.is_staff or self.request.user.is_superuser):
+            raise PermissionDenied("Use ISUP onboarding to register a new device.")
         tenant = serializer.validated_data.get("tenant")
         self._require_tenant_scope(tenant)
         device = serializer.save(owner=self.request.user)
@@ -441,7 +444,10 @@ class DeviceViewSet(viewsets.ModelViewSet):
         tenant = Tenant.objects.filter(code__iexact=validated['tenant_code']).first()
         if tenant is None:
             return Response({'detail': 'Tenant introuvable.'}, status=status.HTTP_400_BAD_REQUEST)
-        self._require_tenant_scope(tenant)
+        if not has_tenant_role(request.user, tenant, TenantRole.OPERATOR):
+            raise PermissionDenied("Insufficient role to register a device.")
+        if not tenant.is_active or not tenant.is_domain_verified:
+            raise PermissionDenied("The tenant must be active and verified.")
 
         sn = validated['sn']
 
@@ -456,6 +462,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
         if device_for_tenant:
             output = DeviceSerializer(device_for_tenant)
             return Response(output.data, status=status.HTTP_200_OK)
+
+        if tenant.device_quota and Device.objects.filter(tenant=tenant).count() >= tenant.device_quota:
+            return Response({"detail": "Device quota exceeded."}, status=status.HTTP_409_CONFLICT)
 
         payload = {
             'DeviceInList': [{
@@ -486,6 +495,9 @@ class DeviceViewSet(viewsets.ModelViewSet):
         add_status = str(out_device.get('status', '')).lower()
         sub_status_code = out_device.get('subStatusCode', '')
 
+        if sub_status_code == 'deviceExist' and not (request.user.is_staff or request.user.is_superuser):
+            return Response({"detail": "Device already exists on the shared gateway; administrator reconciliation required."}, status=status.HTTP_409_CONFLICT)
+
         if add_status not in {'', 'ok', 'success'} and sub_status_code != 'deviceExist':
             return Response(
                 {
@@ -495,7 +507,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
-        dev_index = out_device.get('devIndex') or ''
+        dev_index = str(out_device.get('devIndex') or '').strip()
+        connection_status = "pending"
 
         if not dev_index:
             try:
@@ -516,6 +529,8 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 if ehome_params.get('EhomeID') == sn:
                     dev_index = item.get('devIndex') or ''
                     if dev_index:
+                        state = reported_status(item)
+                        connection_status = state if state != "unknown" else "pending"
                         break
 
         if not dev_index:
@@ -524,13 +539,10 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
-        webhook_payload = self._build_http_host_payload()
-        if webhook_payload:
-            try:
-                gateway_client.set_http_host(dev_index=dev_index, payload=webhook_payload)
-            except Exception:
-                pass
+        if claim_conflicts(tenant, dev_index, sn):
+            return Response({"detail": "Device identity conflict; administrator reconciliation required."}, status=status.HTTP_409_CONFLICT)
 
+        # Do not reconfigure callback destinations automatically during registration.
         with transaction.atomic():
             device = Device.objects.create(
                 owner=request.user,
@@ -539,7 +551,7 @@ class DeviceViewSet(viewsets.ModelViewSet):
                 dev_index=dev_index,
                 name=validated['dev_name'],
                 protocol='ehomeV5',
-                status='online',
+                status=connection_status,
                 device_username=validated.get('device_username', ''),
                 device_password=validated.get('device_password', ''),
             )
@@ -990,8 +1002,8 @@ class DeviceOnboardingJobViewSet(viewsets.GenericViewSet):
         tenant = Tenant.objects.filter(code__iexact=validated["tenant_code"]).first()
         if tenant is None:
             return Response({"detail": "Tenant not found."}, status=status.HTTP_400_BAD_REQUEST)
-        if not has_tenant_role(request.user, tenant, TenantRole.VIEWER):
-            return Response({"detail": "Insufficient tenant scope for this tenant."}, status=status.HTTP_403_FORBIDDEN)
+        if not has_tenant_role(request.user, tenant, TenantRole.OPERATOR):
+            return Response({"detail": "Insufficient role to register a device."}, status=status.HTTP_403_FORBIDDEN)
 
         organization = Organization.objects.filter(id=validated["organization_id"], tenant=tenant).first()
         if organization is None:
@@ -999,7 +1011,7 @@ class DeviceOnboardingJobViewSet(viewsets.GenericViewSet):
         if not has_organization_role(
             request.user,
             organization,
-            allowed_org_roles=("org_admin", "operator", "viewer"),
+            allowed_org_roles=("org_admin", "operator"),
         ) and not has_tenant_role(request.user, tenant, TenantRole.ORG_ADMIN):
             return Response(
                 {"detail": "Insufficient organization scope for this tenant."},
